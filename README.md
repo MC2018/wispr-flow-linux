@@ -14,7 +14,7 @@ that speaks the same protocol.
 
 - Linux on **X11** (tested on Linux Mint 22 / Cinnamon). Wayland is not supported.
 - `node`/`npm`, `7z` (`p7zip-full`), `curl`, `python3`, `python3-xlib`, `python3-pil`
-- Optional, for dictionary suggestions in GTK/Qt/Firefox apps: `python3-gi` and `gir1.2-atspi-2.0`
+- Optional, for dictionary suggestions in GTK/Qt/Firefox apps: `python3-gi`
   (installed by default on Mint)
 
 ## Install / update
@@ -96,6 +96,11 @@ the same in one of two ways.
 
 **Reading the text box (AT-SPI, the Linux accessibility API).** Firefox, Zen and other Gecko browsers,
 GTK and Qt apps.
+
+The helper talks AT-SPI over D-Bus itself (Gio) instead of using libatspi. It only ever calls the app that
+owns the focused window, never the desktop shell, and never asks an app for its whole accessibility cache
+(`GetItems`). libatspi does both on its own, and on Cinnamon that crashes the shell (`impl_GetItems` in
+atk-bridge touches a freed object), so the helper avoids it.
 
 1. Before pasting, it reads the focused text box. After pasting, it finds where the dictated text landed.
 2. It re-reads the box every 0.5 s, and 0.15 s after each key.

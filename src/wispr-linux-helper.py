@@ -317,22 +317,146 @@ class KeyListener(threading.Thread):
 # ---------------------------------------------------------------- edit detection (AT-SPI)
 # After each paste, watch the focused text box and report the user's corrections with UpdateEditedText.
 # The app diffs pasted vs edited text and offers to add corrected words to the dictionary.
+#
+# AT-SPI is spoken over plain D-Bus here, not through libatspi (gir1.2-atspi-2.0), because libatspi crashes
+# Cinnamon. libatspi sends Cache.GetItems to every app it meets: all of them on the first Atspi.get_desktop(),
+# and later any app whose change signals reach it. Cinnamon's accessibility bridge sometimes keeps a freed
+# object in that cache, and GetItems then segfaults Cinnamon (impl_GetItems in at-spi2-core's
+# atk-adaptor/adaptors/cache-adaptor.c). So: the app is found through the registry and the bus daemon only,
+# then just that app is called, GetItems is never sent, no signals are subscribed, and the desktop shell
+# itself is never a target.
 try:
-    import gi
-    gi.require_version("Atspi", "2.0")
-    from gi.repository import Atspi, GLib
-    ATSPI_ERROR = None
+    from gi.repository import Gio, GLib
+    A11Y_ERROR = None
 except (ImportError, ValueError) as _e:
-    Atspi, ATSPI_ERROR = None, repr(_e)
+    Gio, GLib, A11Y_ERROR = None, None, repr(_e)
 
 EMBED = "￼"     # AT-SPI placeholder for an embedded child (contenteditable paragraph, mention chip...)
 MAX_TEXT = 20000     # ignore text boxes longer than this
 MAX_NODES = 400      # cap on accessibles read per snapshot
-BLOCK_ROLE_NAMES = ("PARAGRAPH", "HEADING", "SECTION", "LIST_ITEM", "LIST", "BLOCK_QUOTE", "TABLE_ROW", "FORM")
+
+A11Y_ROOT = "/org/a11y/atspi/accessible/root"
+A11Y_NULL = "/org/a11y/atspi/null"
+I_ACC, I_TEXT, I_HYPERTEXT, I_HYPERLINK, I_COLLECTION = (
+    "org.a11y.atspi." + n for n in ("Accessible", "Text", "Hypertext", "Hyperlink", "Collection"))
+STATE_EDITABLE, STATE_FOCUSED = 7, 12  # AtspiStateType
+ROLE_FRAME, ROLE_TERMINAL, ROLE_WINDOW, ROLE_APPLICATION = 23, 60, 69, 75  # AtspiRole
+# paragraph, heading, section, list item, list, block quote, table row, form
+BLOCK_ROLES = {73, 83, 85, 32, 31, 105, 90, 87}
+# Roles AT-SPI reports when it can't see into the app (Chromium without renderer accessibility).
+OPAQUE_ROLES = {ROLE_FRAME, ROLE_WINDOW, ROLE_APPLICATION}
+MATCH_ALL, SORT_CANONICAL = 1, 1  # AtspiCollectionMatchType.ALL, AtspiCollectionSortOrder.CANONICAL
+# Desktop shells: never read over AT-SPI (see above), keystrokes are followed instead.
+NO_A11Y_PROCESSES = {"cinnamon", "gnome-shell", "muffin"}
 
 
 class TextUnavailable(Exception):
     pass
+
+
+class A11y:
+    """Minimal AT-SPI client over D-Bus. It only ever calls the app it is asked about (see the note above)."""
+    TIMEOUT_MS = 1000
+
+    def __init__(self):
+        self.bus = None
+
+    def connection(self):
+        if self.bus is None or self.bus.is_closed():
+            addr = os.environ.get("AT_SPI_BUS_ADDRESS")
+            if not addr:
+                session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+                addr = session.call_sync("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", None,
+                                         GLib.VariantType("(s)"), Gio.DBusCallFlags.NONE, self.TIMEOUT_MS,
+                                         None).unpack()[0]
+            self.bus = Gio.DBusConnection.new_for_address_sync(
+                addr, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+                None, None)
+        return self.bus
+
+    def call(self, name, path, iface, method, args=None, reply=None):
+        return self.connection().call_sync(name, path, iface, method, args, GLib.VariantType(reply) if reply else None,
+                                           Gio.DBusCallFlags.NO_AUTO_START, self.TIMEOUT_MS, None).unpack()
+
+    def app_for_pid(self, pid):
+        """Root accessible of the app run by `pid`, or None. Asks the registry and the bus daemon, no app."""
+        apps = self.call("org.a11y.atspi.Registry", A11Y_ROOT, I_ACC, "GetChildren", reply="(a(so))")[0]
+        for name, path in apps:
+            try:
+                app_pid = self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                    "GetConnectionUnixProcessID", GLib.Variant("(s)", (name,)), "(u)")[0]
+            except GLib.Error:
+                continue  # the app just went away
+            if app_pid == pid:
+                return Acc(self, name, path)
+        return None
+
+
+class Acc:
+    """One accessible object: an object path in one app (D-Bus name)."""
+
+    def __init__(self, a11y, name, path):
+        self.a11y, self.name, self.path = a11y, name, path
+
+    def _call(self, iface, method, args=None, reply=None):
+        return self.a11y.call(self.name, self.path, iface, method, args, reply)
+
+    def _ref(self, ref):
+        name, path = ref
+        return None if path == A11Y_NULL else Acc(self.a11y, name or self.name, path)
+
+    def _prop(self, iface, prop):
+        return self._call("org.freedesktop.DBus.Properties", "Get", GLib.Variant("(ss)", (iface, prop)), "(v)")[0]
+
+    def has_state(self, state):
+        words = self._call(I_ACC, "GetState", reply="(au)")[0]
+        return state // 32 < len(words) and bool(words[state // 32] >> (state % 32) & 1)
+
+    def role(self):
+        return self._call(I_ACC, "GetRole", reply="(u)")[0]
+
+    def role_name(self):
+        return self._call(I_ACC, "GetRoleName", reply="(s)")[0]
+
+    def has_iface(self, iface):
+        return iface in self._call(I_ACC, "GetInterfaces", reply="(as)")[0]
+
+    def children(self):
+        return [c for c in map(self._ref, self._call(I_ACC, "GetChildren", reply="(a(so))")[0]) if c]
+
+    def child_count(self):
+        return self._prop(I_ACC, "ChildCount")
+
+    def child_at(self, i):
+        return self._ref(self._call(I_ACC, "GetChildAtIndex", GLib.Variant("(i)", (i,)), "((so))")[0])
+
+    def char_count(self):
+        return self._prop(I_TEXT, "CharacterCount")
+
+    def text(self, start, end):
+        return self._call(I_TEXT, "GetText", GLib.Variant("(ii)", (start, end)), "(s)")[0]
+
+    def link_object(self, offset):
+        """The embedded object behind the character at `offset`, through Hypertext, or None."""
+        i = self._call(I_HYPERTEXT, "GetLinkIndex", GLib.Variant("(i)", (offset,)), "(i)")[0]
+        if i < 0:
+            return None
+        link = self._ref(self._call(I_HYPERTEXT, "GetLink", GLib.Variant("(i)", (i,)), "((so))")[0])
+        return link and link._ref(link._call(I_HYPERLINK, "GetObject", GLib.Variant("(i)", (0,)), "((so))")[0])
+
+    def focused_match(self):
+        """First FOCUSED descendant through the Collection interface, or None."""
+        rule = ([1 << STATE_FOCUSED, 0], MATCH_ALL, {}, MATCH_ALL, [0, 0, 0, 0], MATCH_ALL, [], MATCH_ALL, False)
+        found = self._call(I_COLLECTION, "GetMatches",
+                           GLib.Variant("((aiia{ss}iaiiasib)uib)", (rule, SORT_CANONICAL, 1, True)), "(a(so))")[0]
+        return self._ref(found[0]) if found else None
+
+
+def process_name(pid):
+    try:
+        return os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+    except OSError:
+        return ""
 
 
 def common_prefix(a, b):
@@ -630,7 +754,7 @@ class EditObserver(threading.Thread):
     """Watches the text box after a paste. Two modes:
       atspi: read the box over AT-SPI (GTK, Qt, Firefox/Gecko).
       keys:  the box can't be read (Chromium/Electron), so rebuild the text from input events (TypedText).
-    Owns every AT-SPI call (libatspi isn't thread-safe); other threads talk to it through a queue."""
+    Owns every AT-SPI call; other threads talk to it through a queue."""
     POLL = 0.5             # seconds between snapshots while watching
     AFTER_KEY = 0.15       # snapshot this long after a key, so the last state before Enter/focus loss is fresh
     LANDING_TIMEOUT = 2.0  # give up if the paste never shows up in the text box
@@ -647,10 +771,7 @@ class EditObserver(threading.Thread):
         self.keys = False      # keys observation running (raw input + selection events wanted)
         self.pending = None
         self.obs = None
-        self.block_roles = {getattr(Atspi.Role, n) for n in BLOCK_ROLE_NAMES if hasattr(Atspi.Role, n)} if Atspi else set()
-        # Roles AT-SPI reports when it can't see into the app (Chromium without renderer accessibility).
-        self.opaque_roles = {getattr(Atspi.Role, n) for n in ("FRAME", "WINDOW", "APPLICATION")
-                             if hasattr(Atspi.Role, n)} if Atspi else set()
+        self.a11y = A11y() if Gio else None
 
     # ---- called from other threads
     def before_paste(self, paste_id, text, timeout=0.3):
@@ -690,21 +811,14 @@ class EditObserver(threading.Thread):
         self.xd = display.Display()
         self.sel_win = self.xd.screen().root.create_window(0, 0, 1, 1, 0, X.CopyFromParent)
         threading.Thread(target=self.watch_primary, daemon=True).start()
-        log("edit observer started", "(AT-SPI + keystrokes)" if Atspi else "(keystrokes only, no AT-SPI)")
-        ctx = GLib.MainContext.default() if Atspi else None
+        log("edit observer started", "(AT-SPI over D-Bus + keystrokes)" if self.a11y else "(keystrokes only, no AT-SPI)")
         while True:
             timeout = max(0.0, self.obs["next_poll"] - time.time()) if self.obs else None
-            if ctx:  # wake up now and then to let libatspi process its D-Bus messages
-                timeout = min(timeout, 2.0) if timeout is not None else 2.0
             try:
                 cmd = self.q.get(timeout=timeout)
             except queue.Empty:
                 cmd = None
             try:
-                if ctx:  # cache updates (focus, windows, apps): unprocessed they go stale and pile up
-                    for _ in range(5000):
-                        if not ctx.iteration(False):
-                            break
                 if cmd:
                     getattr(self, "cmd_" + cmd[0])(*cmd[1:])
                 if self.obs and time.time() >= self.obs["next_poll"]:
@@ -741,10 +855,10 @@ class EditObserver(threading.Thread):
         budget[0] -= 1
         if budget[0] < 0:
             raise TextUnavailable("too many nodes")
-        n = Atspi.Text.get_character_count(acc)
+        n = acc.char_count()
         if n > MAX_TEXT:
             raise TextUnavailable("too long")
-        raw = Atspi.Text.get_text(acc, 0, n) if n > 0 else ""
+        raw = acc.text(0, n) if n > 0 else ""
         if EMBED not in raw:
             return raw
         out, child_i = [], 0
@@ -754,45 +868,57 @@ class EditObserver(threading.Thread):
                 continue
             child = None
             try:
-                link_i = Atspi.Hypertext.get_link_index(acc, offset)
-                if link_i >= 0:
-                    child = Atspi.Hyperlink.get_object(Atspi.Hypertext.get_link(acc, link_i), 0)
+                child = acc.link_object(offset)
             except Exception:  # noqa: BLE001
                 child = None
-            if child is None and child_i < acc.get_child_count():
-                child = acc.get_child_at_index(child_i)
+            if child is None and child_i < acc.child_count():
+                child = acc.child_at(child_i)
             child_i += 1
-            if child is None or child.get_text_iface() is None:
+            if child is None or not child.has_iface(I_TEXT):
                 continue
-            if child.get_role() in self.block_roles and out and not out[-1].endswith("\n"):
+            if child.role() in BLOCK_ROLES and out and not out[-1].endswith("\n"):
                 out.append("\n")
             out.append(self.read_text(child, budget))
         return "".join(out)
 
+    def read_settled(self, acc, tries=4, gap=0.04):
+        """read_text until two reads agree. Firefox answers the first text request for an element with empty
+        text while it fetches the real text from its content process."""
+        text = self.read_text(acc)
+        for _ in range(tries):
+            time.sleep(gap)
+            again = self.read_text(acc)
+            if again == text:
+                break
+            text = again
+        return text
+
     def find_focused(self, pid):
-        desktop = Atspi.get_desktop(0)
-        for i in range(desktop.get_child_count()):
-            app = desktop.get_child_at_index(i)
-            if app is None or (pid is not None and app.get_process_id() != pid):
-                continue
-            for w in range(app.get_child_count()):
-                win = app.get_child_at_index(w)
-                if win is None or (pid is None and not win.get_state_set().contains(Atspi.StateType.ACTIVE)):
-                    continue
+        """(focused accessible or None, why not). Only the app run by `pid` is ever called (see A11y)."""
+        if self.a11y is None:
+            return None, "no AT-SPI"
+        if pid is None:
+            return None, "window has no PID"
+        name = process_name(pid)
+        if name in NO_A11Y_PROCESSES:
+            return None, f"{name} is not read over AT-SPI"
+        try:
+            app = self.a11y.app_for_pid(pid)
+            if app is None:
+                return None, "app not on AT-SPI"
+            for win in app.children():
                 acc = self.focused_in(win)
                 if acc is not None:
-                    return acc
-        return None
+                    return acc, None
+        except Exception as e:  # noqa: BLE001
+            log("edit observer: AT-SPI lookup failed:", repr(e))
+            return None, "AT-SPI error"
+        return None, "no focused element"
 
     def focused_in(self, win):
-        rule = Atspi.MatchRule.new(Atspi.StateSet.new([Atspi.StateType.FOCUSED]), Atspi.CollectionMatchType.ALL,
-                                   {}, Atspi.CollectionMatchType.ALL, [], Atspi.CollectionMatchType.ALL,
-                                   [], Atspi.CollectionMatchType.ALL, False)
         try:
-            col = win.get_collection_iface()
-            if col is not None:
-                found = Atspi.Collection.get_matches(win, rule, Atspi.CollectionSortOrder.CANONICAL, 1, True)
-                return found[0] if found else None
+            if win.has_iface(I_COLLECTION):
+                return win.focused_match()
         except Exception:  # noqa: BLE001
             pass
         stack, seen = [win], 0  # no Collection interface: bounded depth-first search
@@ -800,9 +926,9 @@ class EditObserver(threading.Thread):
             acc = stack.pop()
             seen += 1
             try:
-                if acc.get_state_set().contains(Atspi.StateType.FOCUSED):
+                if acc.has_state(STATE_FOCUSED):
                     return acc
-                stack.extend(c for c in (acc.get_child_at_index(i) for i in range(acc.get_child_count() - 1, -1, -1)) if c)
+                stack.extend(reversed(acc.children()))
             except Exception:  # noqa: BLE001
                 continue
         return None
@@ -816,20 +942,25 @@ class EditObserver(threading.Thread):
             if not info or info.get("terminal"):
                 return
             base = {"pasteId": paste_id, "text": text, "wid": info["wid"], "app": info.get("bundleId")}
-            acc = self.find_focused(info.get("pid")) if Atspi else None
-            base["why"] = "no AT-SPI" if not Atspi else "no focused element" if acc is None else acc.get_role_name()
+            acc, why = self.find_focused(info.get("pid"))
             if acc is not None:
-                role = acc.get_role()
-                if acc.get_state_set().contains(Atspi.StateType.EDITABLE) and acc.get_text_iface() is not None \
-                        and role != Atspi.Role.TERMINAL:
-                    try:
-                        self.pending = {**base, "mode": "atspi", "acc": acc, "before": self.read_text(acc)}
-                    except TextUnavailable as e:
-                        log("edit observer: skipping text box,", e)
-                    return
-                if role not in self.opaque_roles:
-                    log("edit observer: focused element is not an editable text box:", acc.get_role_name())
-                    return
+                try:
+                    role, role_name = acc.role(), acc.role_name()
+                    base["why"] = role_name
+                    if acc.has_state(STATE_EDITABLE) and acc.has_iface(I_TEXT) and role != ROLE_TERMINAL:
+                        try:
+                            self.pending = {**base, "mode": "atspi", "acc": acc, "before": self.read_settled(acc)}
+                        except TextUnavailable as e:
+                            log("edit observer: skipping text box,", e)
+                        return
+                    if role not in OPAQUE_ROLES:
+                        log("edit observer: focused element is not an editable text box:", role_name)
+                        return
+                except Exception as e:  # noqa: BLE001  (the element went away)
+                    log("edit observer: couldn't read the focused element:", repr(e))
+                    base["why"] = "AT-SPI error"
+            else:
+                base["why"] = why
             if text.strip() and len(text) <= self.MAX_TYPED_TEXT:
                 self.pending = {**base, "mode": "keys"}
         finally:
@@ -987,7 +1118,7 @@ class EditObserver(threading.Thread):
         if self.win.active_wid() != o["wid"]:
             return self.finish("focus_changed")
         try:
-            if not o["acc"].get_state_set().contains(Atspi.StateType.FOCUSED):
+            if not o["acc"].has_state(STATE_FOCUSED):
                 return self.finish("focus_changed")
             text = self.read_text(o["acc"])
         except Exception:  # noqa: BLE001
@@ -1216,9 +1347,8 @@ def main():
     injector = Injector()
     listener = KeyListener()
     listener.start()
-    if Atspi is None:
-        log("AT-SPI bindings missing (python3-gi, gir1.2-atspi-2.0), edits are followed by keystrokes only:",
-            ATSPI_ERROR)
+    if Gio is None:
+        log("python3-gi missing, edits are followed by keystrokes only:", A11Y_ERROR)
     observer = EditObserver()
     observer.start()
     threading.Thread(target=watch_active_window, daemon=True).start()
