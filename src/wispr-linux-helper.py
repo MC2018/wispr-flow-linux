@@ -245,17 +245,20 @@ class KeyListener(threading.Thread):
         self.lock = threading.Lock()
 
     def panic_check(self, vk):
-        """Esc pressed 3 times within 1.5 s quits Wispr Flow: an escape hatch if a window ever blocks the screen."""
+        """Ctrl+Alt+Shift+Esc quits Wispr Flow: an escape hatch if a window ever blocks the screen.
+
+        This used to be Esc pressed 3 times in 1.5 s, but people do that all the time (closing dialogs,
+        Vim, cancelling a menu), so Wispr Flow kept "crashing" for no visible reason."""
         if vk != 27:
             return
-        now = time.time()
-        self.esc_times = [t for t in getattr(self, "esc_times", []) if now - t < 1.5] + [now]
-        if len(self.esc_times) >= 3:
-            log("panic: triple Esc, quitting Wispr Flow (pid %d)" % os.getppid())
-            try:
-                os.kill(os.getppid(), signal.SIGTERM)
-            finally:
-                os._exit(0)
+        held = self.down
+        if not (held & {162, 163} and held & {164, 165} and held & {160, 161}):
+            return
+        log("panic: Ctrl+Alt+Shift+Esc, quitting Wispr Flow (pid %d)" % os.getppid())
+        try:
+            os.kill(os.getppid(), signal.SIGTERM)
+        finally:
+            os._exit(0)
 
     def emit(self, vk, pressed):
         with self.lock:

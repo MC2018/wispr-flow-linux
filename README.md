@@ -27,7 +27,7 @@ that speaks the same protocol.
 Then start **Wispr Flow** from the app menu (or `./run.sh`) and sign in.
 Default shortcuts are the Windows ones: hold **Ctrl+Win** to dictate, **Ctrl+Win+Space** for hands-free.
 
-**Escape hatch:** press **Esc three times** quickly to quit Wispr Flow if a window ever gets stuck.
+**Escape hatch:** press **Ctrl+Alt+Shift+Esc** to quit Wispr Flow if a window ever gets stuck.
 
 ## How it works
 
